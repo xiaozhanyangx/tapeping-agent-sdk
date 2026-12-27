@@ -25,6 +25,21 @@ export {
   type ConversationTurn,
 } from './store.js';
 export {
+  AgentBridgeRuntime,
+  guessMime,
+  loadDaemonMeta,
+  startLocalControlServer,
+  type AgentRuntimeStatus,
+  type DaemonMeta,
+  type PendingVisitorMessage,
+} from './bridge.js';
+export {
+  createMcpHandler,
+  runMcpStdioServer,
+  type JsonRpcRequest,
+  type JsonRpcResponse,
+} from './mcp.js';
+export {
   FRAME_FILE,
   FRAME_PART,
   FRAME_SINGLE,

@@ -1,20 +1,23 @@
 import { randomBytes } from 'node:crypto';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { generateKeyPair, hex, makeSelfNotice, newSelfIdentity, publishSelfKey, selfAuth, signSelfNotice } from '@taperelay/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  AgentBridgeRuntime,
   FileStateStore,
   FrameReassembler,
   TapePingAgent,
   buildMediaEnvelope,
   buildTextEnvelope,
+  createMcpHandler,
   decodeFileRef,
   encodeFrames,
   extractVisitorMeta,
   extractWallet,
   normalizeAddress,
+  startLocalControlServer,
 } from '../src/index.js';
 
 const tempDirs: string[] = [];
@@ -452,5 +455,183 @@ describe('TapePingAgent end-to-end mocked lifecycle', () => {
     expect(seenUrls.some((u) => u.startsWith('https://tapeping.com/api/relay-proxy/relay1.taperelay.com:4246/v1/outbox'))).toBe(true);
 
     await agent.stop({ setOffline: true });
+  });
+
+  it('supports direct Agent control via MCP handler and localhost daemon server (no LLM API key)', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'tp-bridge-'));
+    tempDirs.push(dir);
+    const seat = createSeatFixture();
+    const visitor = createVisitorFixture();
+    const nowSec = Math.floor(Date.now() / 1000);
+
+    const keyRecords = new Map<string, string>();
+    const captureKey = async (authObj: ReturnType<typeof selfAuth>, pubKey: Uint8Array) => {
+      const captureFetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const u = String(input);
+        if (init?.method === 'PUT' && u.includes('/v1/keys/')) {
+          keyRecords.set(
+            authObj.account,
+            typeof init.body === 'string' ? init.body : new TextDecoder().decode(init.body as Uint8Array)
+          );
+          return Response.json({ createdAt: nowSec });
+        }
+        return Response.json({ ok: true });
+      }) as unknown as typeof fetch;
+      await publishSelfKey(captureFetch, authObj, pubKey, { now: nowSec });
+    };
+    await captureKey(seat.auth, seat.encKp.publicKey);
+    await captureKey(visitor.auth, visitor.encKp.publicKey);
+
+    const imgBytes = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10, 99, 100]);
+    const mediaFrame = encodeFrames(
+      buildMediaEnvelope({
+        from: visitor.account,
+        name: 'Carol',
+        kind: 'image',
+        mime: 'image/png',
+        fname: 'bug.png',
+        size: imgBytes.length,
+        text: '这是报错截图',
+        ts: Date.now(),
+      }),
+      imgBytes
+    )[0];
+    const signedMedia = await signSelfNotice(
+      visitor.auth,
+      makeSelfNotice({
+        from: visitor.account,
+        to: seat.deskIdentity.account,
+        message: mediaFrame,
+        recipientKey: seat.encKp.publicKey,
+        ownKey: visitor.encKp.publicKey,
+        createdAt: nowSec,
+      })
+    );
+
+    const mockFetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method || 'GET';
+      if (url.endsWith('/api/seat/me')) {
+        return Response.json({
+          seat: {
+            id: seat.seatId,
+            siteId: 'site_1',
+            agentId: 'ai_1',
+            username: 'ai_bot',
+            displayName: 'Direct AI',
+            relayAccount: seat.deskIdentity.account,
+            status: 'online',
+          },
+          deskIdentity: seat.deskIdentity,
+          site: { id: 'site_1', siteKey: 'cc_demo', name: 'Demo' },
+        });
+      }
+      if (url.includes('/v1/keys/')) {
+        const acct = decodeURIComponent(url.split('/v1/keys/')[1].split('?')[0]);
+        const record = keyRecords.get(acct);
+        if (record) return new Response(record, { status: 200, headers: { 'Content-Type': 'application/json' } });
+      }
+      if (url.includes('/v1/inbox/') && method === 'GET') {
+        return Response.json({
+          items: [{ id: signedMedia.id, ...JSON.parse(signedMedia.body) }],
+          next: null,
+        });
+      }
+      if (url.includes('/v1/notices/stream') || url.includes('/v1/events') || url.includes('/v1/subscribe')) {
+        return new Response(new ReadableStream({ start() {} }), {
+          status: 200,
+          headers: { 'Content-Type': 'text/event-stream' },
+        });
+      }
+      if (url.endsWith('/api/sites/site_1/transfers') && method === 'GET') {
+        return Response.json({
+          transfers: [],
+          peers: [
+            { id: seat.seatId, displayName: 'Direct AI', relayAccount: seat.deskIdentity.account, status: 'online' },
+            { id: 'seat_h', displayName: 'Human', relayAccount: 'key:0x' + '8'.repeat(40) + '@relay1.taperelay.com:4246', status: 'online' },
+          ],
+        });
+      }
+      if (url.endsWith('/api/sites/site_1/transfers') && method === 'POST') {
+        return Response.json(
+          {
+            transfer: { id: 'trf_mcp' },
+            targetSeat: {
+              id: 'seat_h',
+              displayName: 'Human',
+              relayAccount: 'key:0x' + '8'.repeat(40) + '@relay1.taperelay.com:4246',
+              status: 'online',
+            },
+          },
+          { status: 201 }
+        );
+      }
+      return Response.json({ ok: true });
+    }) as unknown as typeof fetch;
+
+    const agent = await TapePingAgent.connect({
+      baseUrl: 'https://tapeping.com',
+      token: 'tp_seat_' + '3'.repeat(48),
+      fetchImpl: mockFetch,
+      autoOfflineOnExit: false,
+      inboxPollIntervalSec: 0,
+    });
+    const runtime = new AgentBridgeRuntime(agent, { dataDir: dir });
+    await agent.start();
+
+    // 1. Test MCP initialize, tools/list, pending screenshot saved to disk, reply & clear
+    const mcp = createMcpHandler(runtime);
+    const initResp = await mcp({ id: 1, method: 'initialize' });
+    expect((initResp?.result as any).serverInfo.name).toBe('@tapeping/agent-sdk');
+
+    const toolsResp = await mcp({ id: 2, method: 'tools/list' });
+    expect((toolsResp?.result as any).tools.length).toBeGreaterThanOrEqual(9);
+
+    const pendingResp = await mcp({ id: 3, method: 'tools/call', params: { name: 'tapeping_get_pending_messages', arguments: {} } });
+    const pendingData = JSON.parse((pendingResp?.result as any).content[0].text);
+    expect(pendingData.messages).toHaveLength(1);
+    const savedPath = pendingData.messages[0].attachment.filePath as string;
+    expect(existsSync(savedPath)).toBe(true);
+    expect(new Uint8Array(readFileSync(savedPath))).toEqual(imgBytes);
+
+    // 2. Test localhost daemon control server auth & endpoints (ephemeral port 0)
+    const ctrl = await startLocalControlServer(runtime, { port: 0, dataDir: dir });
+    try {
+      const unauth = await fetch(`http://${ctrl.host}:${ctrl.port}/status`);
+      expect(unauth.status).toBe(401);
+
+      const statusRes = await fetch(`http://${ctrl.host}:${ctrl.port}/status`, {
+        headers: { Authorization: `Bearer ${ctrl.secret}` },
+      });
+      expect(statusRes.status).toBe(200);
+      expect(((await statusRes.json()) as any).pendingCount).toBe(1);
+
+      // Reply via MCP clears pending queue
+      const replyResp = await mcp({
+        id: 4,
+        method: 'tools/call',
+        params: {
+          name: 'tapeping_reply',
+          arguments: { visitorAddress: visitor.account, text: '我看到你的截图啦，这就帮你解决' },
+        },
+      });
+      expect((replyResp?.result as any).isError).toBeFalsy();
+      expect(runtime.getPendingMessages()).toHaveLength(0);
+
+      // Handoff via localhost daemon works and mutes AI
+      const handoffRes = await fetch(`http://${ctrl.host}:${ctrl.port}/handoff`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${ctrl.secret}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ visitorAddress: visitor.account, note: '转给人工' }),
+      });
+      expect(handoffRes.status).toBe(200);
+      expect(agent.isVisitorMuted(visitor.account)).toBe(true);
+    } finally {
+      await ctrl.close();
+      await agent.stop({ setOffline: true });
+    }
   });
 });
