@@ -337,4 +337,120 @@ describe('TapePingAgent end-to-end mocked lifecycle', () => {
     const offCall = calls.find((c) => c.url.endsWith('/api/seat/status') && c.method === 'PATCH');
     expect(offCall?.body.status).toBe('offline');
   });
+
+  it('automatically falls back to 443 /api/relay-proxy when direct :4246 returns HTTP 503', async () => {
+    const seat = createSeatFixture();
+    const visitor = createVisitorFixture();
+    const nowSec = Math.floor(Date.now() / 1000);
+
+    const keyRecords = new Map<string, string>();
+    const captureKey = async (authObj: ReturnType<typeof selfAuth>, pubKey: Uint8Array) => {
+      const captureFetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const u = String(input);
+        if (init?.method === 'PUT' && u.includes('/v1/keys/')) {
+          keyRecords.set(
+            authObj.account,
+            typeof init.body === 'string' ? init.body : new TextDecoder().decode(init.body as Uint8Array)
+          );
+          return Response.json({ createdAt: nowSec });
+        }
+        return Response.json({ ok: true });
+      }) as unknown as typeof fetch;
+      await publishSelfKey(captureFetch, authObj, pubKey, { now: nowSec });
+    };
+    await captureKey(seat.auth, seat.encKp.publicKey);
+    await captureKey(visitor.auth, visitor.encKp.publicKey);
+
+    const frame = encodeFrames(buildTextEnvelope(visitor.account, 'Eve', '走 443 代理也能收到吗？'))[0];
+    const signedMsg = await signSelfNotice(
+      visitor.auth,
+      makeSelfNotice({
+        from: visitor.account,
+        to: seat.deskIdentity.account,
+        message: frame,
+        recipientKey: seat.encKp.publicKey,
+        ownKey: visitor.encKp.publicKey,
+        createdAt: nowSec,
+      })
+    );
+
+    const seenUrls: string[] = [];
+    const mockFetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method || 'GET';
+      seenUrls.push(url);
+
+      // Simulate cloud PC / outbound proxy returning 503 on direct :4246
+      if (url.startsWith('https://relay1.taperelay.com:4246/')) {
+        return new Response('Service Unavailable', { status: 503 });
+      }
+      if (url.endsWith('/api/seat/me')) {
+        return Response.json({
+          seat: {
+            id: seat.seatId,
+            siteId: 'site_1',
+            agentId: 'ai_1',
+            username: 'ai_bot',
+            displayName: 'AI Support',
+            relayAccount: seat.deskIdentity.account,
+            status: 'online',
+          },
+          deskIdentity: seat.deskIdentity,
+          site: { id: 'site_1', siteKey: 'cc_demo', name: 'Demo' },
+        });
+      }
+      if (url.endsWith('/api/seat/heartbeat')) {
+        return Response.json({ ok: true, status: 'online', ttlSeconds: 90 });
+      }
+      if (url.endsWith('/api/seat/status')) {
+        return Response.json({ ok: true, status: 'offline' });
+      }
+      if (url.startsWith('https://tapeping.com/api/relay-proxy/relay1.taperelay.com:4246/v1/keys/')) {
+        const acct = decodeURIComponent(url.split('/v1/keys/')[1].split('?')[0]);
+        const record = keyRecords.get(acct);
+        if (record) {
+          return new Response(record, { status: 200, headers: { 'Content-Type': 'application/json' } });
+        }
+        return Response.json({ error: 'not found' }, { status: 404 });
+      }
+      if (url.includes('/api/relay-proxy/') && url.includes('/v1/inbox/') && method === 'GET') {
+        return Response.json({
+          items: [{ id: signedMsg.id, ...JSON.parse(signedMsg.body) }],
+          next: null,
+        });
+      }
+      if (url.includes('/api/relay-proxy/') && (url.includes('/v1/notices/stream') || url.includes('/v1/events') || url.includes('/v1/subscribe'))) {
+        return new Response(new ReadableStream({ start() {} }), {
+          status: 200,
+          headers: { 'Content-Type': 'text/event-stream' },
+        });
+      }
+      return Response.json({ ok: true });
+    }) as unknown as typeof fetch;
+
+    const errors: string[] = [];
+    const received: string[] = [];
+    const agent = await TapePingAgent.connect({
+      baseUrl: 'https://tapeping.com',
+      token: 'tp_seat_' + '2'.repeat(48),
+      fetchImpl: mockFetch,
+      autoOfflineOnExit: false,
+      inboxPollIntervalSec: 0,
+    });
+    agent.onError((e) => errors.push(e.message));
+    agent.onMessage(async (ctx) => {
+      received.push(ctx.text);
+      await ctx.reply('已通过 443 代理回复');
+    });
+
+    await agent.start();
+
+    expect(errors).toEqual([]);
+    expect(agent.usingRelayProxy).toBe(true);
+    expect(received).toEqual(['走 443 代理也能收到吗？']);
+    expect(seenUrls.some((u) => u.startsWith('https://tapeping.com/api/relay-proxy/relay1.taperelay.com:4246/v1/keys/'))).toBe(true);
+    expect(seenUrls.some((u) => u.startsWith('https://tapeping.com/api/relay-proxy/relay1.taperelay.com:4246/v1/outbox'))).toBe(true);
+
+    await agent.stop({ setOffline: true });
+  });
 });

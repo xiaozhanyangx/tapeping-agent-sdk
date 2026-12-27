@@ -133,6 +133,10 @@ export interface AgentCommonOptions {
     displayName?: string;
     /** Disable automatic read receipts (default: true = send read receipts) */
     sendReadReceipts?: boolean;
+    /** Route TapeRelay traffic through `${baseUrl}/api/relay-proxy/:host/*` (default: 'auto') */
+    relayProxy?: 'auto' | 'always' | 'never';
+    /** Periodic inbox catch-up poll interval in seconds (default: 15, 0 to disable) */
+    inboxPollIntervalSec?: number;
 }
 export interface AgentConnectOptions extends AgentCommonOptions {
     token: string;
@@ -165,12 +169,17 @@ export declare class TapePingAgent {
     private readonly maxHistoryPerVisitor;
     private readonly displayName;
     private readonly sendReadReceipts;
+    private readonly relayProxyMode;
+    private useRelayProxyFallback;
+    private readonly inboxPollIntervalSec;
     private messageHandler;
     private joinHandler;
     private errorHandler;
     private stateHandler;
     private stopSub;
     private heartbeatTimer;
+    private inboxPollTimer;
+    private pullingInbox;
     private flushReadTimer;
     private processChain;
     private running;
@@ -178,6 +187,10 @@ export declare class TapePingAgent {
     private signalBound;
     private readonly onSignal;
     private constructor();
+    /** Whether TapeRelay traffic is currently routed via `${baseUrl}/api/relay-proxy`. */
+    get usingRelayProxy(): boolean;
+    private toRelayProxyUrl;
+    private readonly relayHttp;
     /** Connect using a long-lived Seat API Token (`tp_seat_...`). */
     static connect(options: AgentConnectOptions): Promise<TapePingAgent>;
     /** Connect using a seat username & password (issues a 7-day JWT). */

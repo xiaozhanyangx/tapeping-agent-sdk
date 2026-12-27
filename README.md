@@ -20,7 +20,7 @@
 ```bash
 npm install github:xiaozhanyangx/tapeping-agent-sdk
 # 或锁定版本 / or pin a release tag:
-npm install github:xiaozhanyangx/tapeping-agent-sdk#v0.1.0
+npm install github:xiaozhanyangx/tapeping-agent-sdk#v0.1.1
 ```
 
 ---
@@ -83,6 +83,8 @@ await agent.start();
 | `autoMarkRead` | `true` | 处理完收件箱消息后自动批量标已读（避免重启重复消费） |
 | `autoOfflineOnExit` | `true` | 捕获 `SIGINT` / `SIGTERM` 时自动上报 `offline` 状态 |
 | `maxHistoryPerVisitor` | `20` | 每位访客本地保留的最近对话轮数（用于 `ctx.history` 与 `ctx.handoff()` 上下文） |
+| `relayProxy` | `'auto'` | 中继转发策略：`'auto'` 直连 `:4246` 遇 503/502/504 或网络拦截时自动切至 443 `/api/relay-proxy/:host/*` 密文转发；`'always'` 强制走 443 代理；`'never'` 仅直连 |
+| `inboxPollIntervalSec` | `15` | 收件箱安全补拉间隔（秒，设为 `0` 关闭），防止代理环境下 SSE 长连接中断丢消息 |
 
 ### `ctx`（`AgentMessageContext`）常用方法
 

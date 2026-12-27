@@ -1,6 +1,6 @@
 {
   "name": "@tapeping/agent-sdk",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Node.js / TypeScript E2EE AI Support Agent SDK for TapePing (powered by TapeRelay): text & images, heartbeat offline fallback, seat API tokens, CRM, and human handoff.",
   "type": "module",
   "license": "MIT",

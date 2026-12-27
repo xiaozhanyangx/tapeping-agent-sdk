@@ -174,6 +174,10 @@ export interface AgentCommonOptions {
   displayName?: string;
   /** Disable automatic read receipts (default: true = send read receipts) */
   sendReadReceipts?: boolean;
+  /** Route TapeRelay traffic through `${baseUrl}/api/relay-proxy/:host/*` (default: 'auto') */
+  relayProxy?: 'auto' | 'always' | 'never';
+  /** Periodic inbox catch-up poll interval in seconds (default: 15, 0 to disable) */
+  inboxPollIntervalSec?: number;
 }
 
 export interface AgentConnectOptions extends AgentCommonOptions {
@@ -218,6 +222,9 @@ export class TapePingAgent {
   private readonly maxHistoryPerVisitor: number;
   private readonly displayName: string;
   private readonly sendReadReceipts: boolean;
+  private readonly relayProxyMode: 'auto' | 'always' | 'never';
+  private useRelayProxyFallback: boolean;
+  private readonly inboxPollIntervalSec: number;
 
   private messageHandler: ((ctx: AgentMessageContext) => unknown | Promise<unknown>) | null = null;
   private joinHandler: ((ctx: VisitorJoinContext) => unknown | Promise<unknown>) | null = null;
@@ -226,6 +233,8 @@ export class TapePingAgent {
 
   private stopSub: (() => void) | null = null;
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+  private inboxPollTimer: ReturnType<typeof setInterval> | null = null;
+  private pullingInbox = false;
   private flushReadTimer: ReturnType<typeof setTimeout> | null = null;
   private processChain: Promise<void> = Promise.resolve();
   private running = false;
@@ -269,7 +278,61 @@ export class TapePingAgent {
     this.maxHistoryPerVisitor = Math.max(2, Math.min(40, opts.maxHistoryPerVisitor ?? 20));
     this.displayName = opts.displayName || session.seat.displayName || 'AI Support';
     this.sendReadReceipts = opts.sendReadReceipts ?? true;
+    this.relayProxyMode = opts.relayProxy ?? 'auto';
+    this.useRelayProxyFallback = this.relayProxyMode === 'always';
+    this.inboxPollIntervalSec = Math.max(0, opts.inboxPollIntervalSec ?? 15);
   }
+
+  /** Whether TapeRelay traffic is currently routed via `${baseUrl}/api/relay-proxy`. */
+  get usingRelayProxy(): boolean {
+    return this.useRelayProxyFallback;
+  }
+
+  private toRelayProxyUrl(input: string): string | null {
+    try {
+      const u = new URL(input);
+      if (!/^[a-z0-9-]+\.taperelay\.com$/i.test(u.hostname)) return null;
+      const host = u.port ? `${u.hostname}:${u.port}` : u.hostname;
+      return `${this.baseUrl}/api/relay-proxy/${host}${u.pathname}${u.search}`;
+    } catch {
+      return null;
+    }
+  }
+
+  private readonly relayHttp: typeof fetch = async (
+    input: string | URL | Request,
+    init?: RequestInit
+  ): Promise<Response> => {
+    const urlStr =
+      typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    const proxyUrl = this.relayProxyMode === 'never' ? null : this.toRelayProxyUrl(urlStr);
+    if (proxyUrl && this.useRelayProxyFallback) {
+      return this.http(proxyUrl, init);
+    }
+    try {
+      const res = await this.http(input, init);
+      if (
+        proxyUrl &&
+        this.relayProxyMode === 'auto' &&
+        (res.status === 407 || res.status === 502 || res.status === 503 || res.status === 504)
+      ) {
+        try {
+          await res.body?.cancel();
+        } catch {
+          // ignore body cancel errors
+        }
+        this.useRelayProxyFallback = true;
+        return this.http(proxyUrl, init);
+      }
+      return res;
+    } catch (err) {
+      if (proxyUrl && this.relayProxyMode === 'auto' && !init?.signal?.aborted) {
+        this.useRelayProxyFallback = true;
+        return this.http(proxyUrl, init);
+      }
+      throw err;
+    }
+  };
 
   /** Connect using a long-lived Seat API Token (`tp_seat_...`). */
   static async connect(options: AgentConnectOptions): Promise<TapePingAgent> {
@@ -487,14 +550,14 @@ export class TapePingAgent {
 
   private async ensureKeyPublished() {
     try {
-      const { key } = await fetchSelfKey(this.http, this.account);
+      const { key } = await fetchSelfKey(this.relayHttp, this.account);
       if (Buffer.from(key).toString('hex') === this.identity.encPublicKeyHex.toLowerCase()) {
         return;
       }
     } catch {
       // Proceed to publish
     }
-    await publishSelfKey(this.http, this.auth, this.encKeyPair.publicKey, {
+    await publishSelfKey(this.relayHttp, this.auth, this.encKeyPair.publicKey, {
       now: Math.floor(Date.now() / 1000),
     });
   }
@@ -503,7 +566,7 @@ export class TapePingAgent {
     const norm = normalizeAddress(visitorAddress);
     const hit = this.visitorKeys.get(norm);
     if (hit && Date.now() - hit.at < 10 * 60_000) return hit.key;
-    const { key } = await fetchSelfKey(this.http, norm);
+    const { key } = await fetchSelfKey(this.relayHttp, norm);
     this.visitorKeys.set(norm, { key, at: Date.now() });
     return key;
   }
@@ -511,7 +574,7 @@ export class TapePingAgent {
   private async allowVisitor(visitorAddress: string) {
     const norm = normalizeAddress(visitorAddress);
     if (this.state.allowedVisitors.includes(norm)) return;
-    await updateSenders(this.http, this.auth, {
+    await updateSenders(this.relayHttp, this.auth, {
       allow: [norm],
       now: Math.floor(Date.now() / 1000),
     }).catch(() => {});
@@ -540,7 +603,7 @@ export class TapePingAgent {
         createdAt: nowSec,
       });
       const signed = await signSelfNotice(this.auth, notice);
-      await submitSelfNotice(this.http, this.auth, signed, { now: nowSec });
+      await submitSelfNotice(this.relayHttp, this.auth, signed, { now: nowSec });
       this.seenSet.add(signed.id);
       lastId = signed.id;
     }
@@ -654,7 +717,7 @@ export class TapePingAgent {
       now: Math.floor(Date.now() / 1000),
     });
     if (body) headers['Content-Type'] = 'application/json';
-    return this.http(`${serverUrl(server)}${path}${query ? `?${query}` : ''}`, {
+    return this.relayHttp(`${serverUrl(server)}${path}${query ? `?${query}` : ''}`, {
       method,
       headers,
       body,
@@ -687,6 +750,8 @@ export class TapePingAgent {
   }
 
   private async pullUnread(isInitial: boolean): Promise<number> {
+    if (this.pullingInbox || this.disposed) return 0;
+    this.pullingInbox = true;
     const path = `/v1/inbox/${this.account}`;
     let cursor: string | null = null;
     let count = 0;
@@ -717,6 +782,8 @@ export class TapePingAgent {
       }
     } catch (err) {
       this.emitError(err);
+    } finally {
+      this.pullingInbox = false;
     }
     return count;
   }
@@ -746,7 +813,7 @@ export class TapePingAgent {
       ) => Promise<{ bytes: Uint8Array; manifest?: { contentType?: string } }>;
     };
     if (!api.createClient || !api.readEncryptedFile) return null;
-    const client = api.createClient({ fetch: this.http });
+    const client = api.createClient({ fetch: this.relayHttp });
     for (const envSha of ref.envelopes) {
       try {
         const opened = await api.readEncryptedFile(client, ref.servers, envSha, [this.encKeyPair]);
@@ -942,7 +1009,7 @@ export class TapePingAgent {
     await this.pullUnread(true);
     await this.processChain;
 
-    this.stopSub = subscribeNotices(this.http, this.auth, {
+    this.stopSub = subscribeNotices(this.relayHttp, this.auth, {
       keyPair: this.encKeyPair,
       now: () => Math.floor(Date.now() / 1000),
       onNotice: (notice) => {
@@ -958,6 +1025,16 @@ export class TapePingAgent {
       },
     });
 
+    if (this.inboxPollIntervalSec > 0) {
+      this.inboxPollTimer = setInterval(() => {
+        if (this.disposed) return;
+        void this.pullUnread(false);
+      }, this.inboxPollIntervalSec * 1000);
+      if (typeof this.inboxPollTimer.unref === 'function') {
+        this.inboxPollTimer.unref();
+      }
+    }
+
     this.emitState('online');
   }
 
@@ -967,6 +1044,10 @@ export class TapePingAgent {
     if (this.heartbeatTimer) {
       clearInterval(this.heartbeatTimer);
       this.heartbeatTimer = null;
+    }
+    if (this.inboxPollTimer) {
+      clearInterval(this.inboxPollTimer);
+      this.inboxPollTimer = null;
     }
     if (this.flushReadTimer) {
       clearTimeout(this.flushReadTimer);
